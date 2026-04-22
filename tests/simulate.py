@@ -36,6 +36,8 @@ def main():
     parser.add_argument('--duration', type=int, default=30, help='drill duration in seconds')
     parser.add_argument('--speed', type=float, default=1.0,
                         help='playback speed multiplier (>1 = faster than real time)')
+    parser.add_argument('--audible', action='store_true',
+                        help='play audio through speakers while simulating')
     args = parser.parse_args()
 
     sources = {c: source_label(c) for c in args.chords}
@@ -52,10 +54,10 @@ def main():
     def on_change(chord, conf, changes, elapsed):
         print(f"  [{elapsed:5.1f}s]  → {chord:<8}  conf: {conf:.0%}  total: {changes}")
 
-    speed = args.speed
+    speed, audible = args.speed, args.audible
     result = drill.run(
         on_change=on_change,
-        stream_factory=lambda cb: SyntheticStream(cb, sequence, speed=speed),
+        stream_factory=lambda cb: SyntheticStream(cb, sequence, speed=speed, audible=audible),
     )
 
     expected = args.cpm * args.duration / 60

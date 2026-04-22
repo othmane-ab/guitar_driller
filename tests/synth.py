@@ -71,6 +71,8 @@ def chord_audio(chord_name: str, duration: float = 2.0,
         end = min(n_samples, delay + len(sig))
         out[delay:end] += sig[:end - delay]
 
+    if len(out) == 0:
+        return out
     peak = np.abs(out).max()
     if peak > 0:
         out = out / peak * 0.8

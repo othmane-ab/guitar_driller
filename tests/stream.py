@@ -11,6 +11,7 @@ Use ('', duration_s) for silence gaps between chords.
 import threading
 import time
 import numpy as np
+import sounddevice as sd
 
 from drills.chord_change_drill import SAMPLE_RATE, BLOCK_SIZE
 from tests.audio_source import get_chord_audio
@@ -21,11 +22,13 @@ class SyntheticStream:
     def __init__(self, callback, sequence: list[tuple],
                  sample_rate: int = SAMPLE_RATE,
                  block_size: int = BLOCK_SIZE,
-                 speed: float = 1.0):
+                 speed: float = 1.0,
+                 audible: bool = False):
         self._callback = callback
         self._sample_rate = sample_rate
         self._block_size = block_size
         self._speed = speed
+        self._audible = audible
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
@@ -51,6 +54,8 @@ class SyntheticStream:
 
     def _run(self):
         sleep_per_block = self._block_size / self._sample_rate / self._speed
+        if self._audible:
+            sd.play(self._full, samplerate=self._sample_rate)
         pos = 0
         while pos < len(self._full) and not self._stop.is_set():
             chunk = self._full[pos: pos + self._block_size]
@@ -59,3 +64,5 @@ class SyntheticStream:
             self._callback(chunk.reshape(-1, 1), None, None, None)
             pos += self._block_size
             time.sleep(sleep_per_block)
+        if self._audible:
+            sd.stop()
