@@ -27,6 +27,7 @@ CHORD_INTERVALS = {
     '5':    [0, 7],           # power chord
     'dim':  [0, 3, 6],        # diminished
     'aug':  [0, 4, 8],        # augmented
+    'add9': [0, 2, 4, 7],     # add9
 }
 
 def _build_template(root, intervals):
