@@ -52,16 +52,56 @@ def _save(data: dict):
         json.dump(data, f, indent=2)
 
 
-def record_session(chord_a: str, chord_b: str, cpm: int, avg_conf: float, duration_s: int):
+def record_session(chord_a: str, chord_b: str, cpm: int, avg_conf: float, duration_s: int,
+                   detected_changes: int | None = None,
+                   reported_changes: int | None = None,
+                   recording: str | None = None):
+    """
+    detected_changes: count from the detector.
+    reported_changes: count the user entered (None if they accepted the detected count).
+    recording: WAV filename (basename only) for later debugging.
+    cpm is always computed from reported_changes when provided, detected otherwise.
+    """
     data = _load()
     key = pair_key(chord_a, chord_b)
-    data['pairs'].setdefault(key, []).append({
+    entry: dict = {
         'date': str(date.today()),
         'cpm': cpm,
         'avg_conf': round(avg_conf, 3),
         'duration_s': duration_s,
-    })
+    }
+    if detected_changes is not None:
+        entry['detected_changes'] = detected_changes
+    if reported_changes is not None:
+        entry['reported_changes'] = reported_changes
+    if recording:
+        entry['recording'] = recording
+    data['pairs'].setdefault(key, []).append(entry)
     _save(data)
+
+
+def pair_done_today(chord_a: str, chord_b: str) -> bool:
+    """True if this pair already has a session recorded today."""
+    data = _load()
+    key = pair_key(chord_a, chord_b)
+    today = str(date.today())
+    return any(s['date'] == today for s in data['pairs'].get(key, []))
+
+
+def pair_detection_rate(chord_a: str, chord_b: str) -> float | None:
+    """
+    Average ratio of detected / reported changes over sessions where both were recorded.
+    < 1.0 means the detector is under-counting. None if no comparison data yet.
+    """
+    data = _load()
+    key = pair_key(chord_a, chord_b)
+    history = data['pairs'].get(key, [])
+    rates = [
+        s['detected_changes'] / s['reported_changes']
+        for s in history
+        if s.get('reported_changes') and s.get('detected_changes') is not None
+    ]
+    return round(sum(rates) / len(rates), 2) if rates else None
 
 
 def add_song(name: str, pairs: list[tuple[str, str]]):
@@ -258,14 +298,18 @@ def get_riffs() -> dict:
 
 def record_riff_session(riff_name: str, accuracy: float,
                         avg_transition_ms: float | None,
-                        transitions: dict[str, float]):
+                        transitions: dict[str, float],
+                        recording: str | None = None):
     data = _load()
-    data.setdefault('riffs', {}).setdefault(riff_name, []).append({
+    entry: dict = {
         'date': str(date.today()),
         'accuracy': round(accuracy, 3),
         'avg_transition_ms': round(avg_transition_ms) if avg_transition_ms else None,
         'transitions': {k: round(v) for k, v in transitions.items()},
-    })
+    }
+    if recording:
+        entry['recording'] = recording
+    data.setdefault('riffs', {}).setdefault(riff_name, []).append(entry)
     _save(data)
 
 

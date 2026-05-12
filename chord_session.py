@@ -29,10 +29,24 @@ from data.progress import (
     add_song, get_songs, record_session,
     song_pairs_ranked, all_pairs_ranked,
     classify_pair, drill_duration, pair_median_cpm, stats_table,
+    pair_detection_rate, pair_done_today,
 )
+from data.chord_fingerings import format_pair
+from recordings import recording_wrap
 
 STRENGTH_LABEL = {'weak': '🔴', 'medium': '🟡', 'strong': '🟢'}
 STRENGTH_LABEL_PLAIN = {'weak': '[weak]  ', 'medium': '[medium]', 'strong': '[strong]'}
+
+
+def _end_beep():
+    """Two short beeps to signal that the drill timer has ended."""
+    sr = 22050
+    t = np.linspace(0, 0.15, int(sr * 0.15), endpoint=False)
+    tone = (np.sin(2 * np.pi * 880 * t) * np.exp(-t * 20) * 0.6).astype(np.float32)
+    silence = np.zeros(int(sr * 0.08), dtype=np.float32)
+    signal = np.concatenate([tone, silence, tone])
+    sd.play(signal, samplerate=sr)
+    sd.wait()
 
 
 def _label(strength: str) -> str:
@@ -135,6 +149,12 @@ def _run_pair(chord_a: str, chord_b: str, duration_s: int):
     print(f"  Duration: {duration_s}s")
     print(f"{'─' * 40}")
 
+    diagram = format_pair(chord_a, chord_b)
+    if diagram:
+        print()
+        print(diagram)
+        print()
+
     if not _calibrate_pair(chord_a, chord_b):
         print("  Skipping this pair.")
         return None
@@ -166,17 +186,46 @@ def _run_pair(chord_a: str, chord_b: str, duration_s: int):
             end='', flush=True
         )
 
-    drill = ChordChangeDrill([chord_a, chord_b], duration_s=duration_s)
-    result = drill.run(on_change=on_change, on_tick=on_tick)
+    rec_info: dict = {}
+    base_factory = lambda cb: sd.InputStream(
+        samplerate=SAMPLE_RATE, blocksize=BLOCK_SIZE, channels=1, callback=cb
+    )
+    label = f'chord_{chord_a}+{chord_b}'
+    stream_factory = recording_wrap(base_factory, label, SAMPLE_RATE, out=rec_info)
 
-    print(f"\n\n  Result: {result['changes']} changes  "
+    drill = ChordChangeDrill([chord_a, chord_b], duration_s=duration_s)
+    result = drill.run(on_change=on_change, on_tick=on_tick, stream_factory=stream_factory)
+    _end_beep()
+
+    detected = result['changes']
+    print(f"\n\n  Result: {detected} changes  "
           f"→ {result['cpm']} CPM  "
           f"avg conf: {result['avg_conf']:.0%}")
 
-    record_session(chord_a, chord_b, result['cpm'], result['avg_conf'], result['duration_s'])
+    reported = detected
+    cpm = result['cpm']
+    try:
+        raw = input(f"  Your count? [Enter to accept {detected}]: ").strip()
+        if raw.isdigit():
+            reported = int(raw)
+            cpm = round(reported / (result['duration_s'] / 60))
+            print(f"  Using your count: {reported} changes → {cpm} CPM  "
+                  f"(detector caught {detected / reported:.0%})")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+    wav_name = rec_info['path'].name if rec_info.get('path') else None
+    record_session(
+        chord_a, chord_b, cpm, result['avg_conf'], result['duration_s'],
+        detected_changes=detected,
+        reported_changes=reported if reported != detected else None,
+        recording=wav_name,
+    )
 
     new_median = pair_median_cpm(chord_a, chord_b)
-    print(f"  Updated median: {_bar(new_median)}")
+    det_rate = pair_detection_rate(chord_a, chord_b)
+    rate_str = f'  detection rate {det_rate:.0%}' if det_rate is not None else ''
+    print(f"  Updated median: {_bar(new_median)}{rate_str}")
 
     return result
 
@@ -202,16 +251,24 @@ def cmd_song(args):
         print(e)
         sys.exit(1)
 
+    pending = [(a, b) for a, b in pairs if not pair_done_today(a, b)]
+    done_today = [(a, b) for a, b in pairs if pair_done_today(a, b)]
+
     print(f"\n  Song: {args.song}  ({len(pairs)} pairs, weakest first)\n")
-    total = sum(drill_duration(a, b) for a, b in pairs)
-    print(f"  Estimated time: {total // 60}m {total % 60}s\n")
+    if done_today:
+        print(f"  Already done today: {', '.join(f'{a}+{b}' for a, b in done_today)}")
+    if not pending:
+        print("  All pairs done today. Nothing left to practice.")
+        return
+    total = sum(drill_duration(a, b) for a, b in pending)
+    print(f"  Remaining: {len(pending)} pairs  ~{total // 60}m {total % 60}s\n")
 
     input("  Press Enter to start...")
 
-    for chord_a, chord_b in pairs:
+    for chord_a, chord_b in pending:
         duration_s = drill_duration(chord_a, chord_b)
         _run_pair(chord_a, chord_b, duration_s)
-        if (chord_a, chord_b) != pairs[-1]:
+        if (chord_a, chord_b) != pending[-1]:
             input("\n  Press Enter for next pair...")
 
     print("\n  Session complete.")
@@ -232,6 +289,9 @@ def cmd_train(args):
     for chord_a, chord_b in pairs:
         if elapsed_total >= time_limit_s:
             break
+        if pair_done_today(chord_a, chord_b):
+            print(f"  {chord_a} ↔ {chord_b}  already done today, skipping.")
+            continue
         duration_s = min(drill_duration(chord_a, chord_b), int(time_limit_s - elapsed_total))
         if duration_s < 10:
             break

@@ -57,14 +57,15 @@ class RiffDrill:
         self.notes = notes
         self.timeout_per_note = timeout_per_note
 
-    def run(self, on_note_result=None) -> RiffResult:
+    def run(self, on_note_result=None, stream_factory=None) -> RiffResult:
         """
         on_note_result(index, result, next_note) — called after each note attempt.
+        stream_factory: optional callable(callback) → context manager, for testing.
         Returns RiffResult.
         """
         result = RiffResult()
         detector = NoteDetector()
-        detector.start()
+        detector.start(stream_factory=stream_factory)
 
         last_detected_time: float | None = None
 

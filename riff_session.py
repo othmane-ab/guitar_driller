@@ -13,8 +13,13 @@ Usage:
 import argparse
 import curses
 import sys
+import threading
 import time
 
+import numpy as np
+import sounddevice as sd
+
+from detector import NoteDetector, SAMPLE_RATE, BLOCK_SIZE
 from drills.riff_drill import RiffDrill, RiffNote, NoteResult
 from data.progress import (
     add_riff, get_riff, get_riffs, record_riff_session,
@@ -23,6 +28,7 @@ from data.progress import (
 
 STRINGS = {1: 'e', 2: 'B', 3: 'G', 4: 'D', 5: 'A', 6: 'E'}
 TAB_COLS = 3   # width of each fret cell in tab display
+CALIBRATION_GUIDED_MAX = 10  # use riff notes as calibration targets when riff is this long or shorter
 
 
 def _parse_note_arg(s: str) -> RiffNote:
@@ -116,7 +122,136 @@ def _render(stdscr, riff_name: str, notes: list[RiffNote],
     stdscr.refresh()
 
 
+def _calibrate(stdscr, riff_notes: list[RiffNote] | None = None) -> bool:
+    """
+    Live mic calibration screen. Shows RMS level bar and detected notes.
+
+    If riff_notes has ≤ 6 notes, asks the user to play each one in order so
+    the detector warms up on the actual riff notes.
+    Otherwise falls back to "play any 3 notes".
+
+    Returns True when the user confirms ready, False if they press q to cancel.
+    """
+    targets: list[str] = []
+    if riff_notes and len(riff_notes) <= CALIBRATION_GUIDED_MAX:
+        targets = [n.note for n in riff_notes]
+        guided = True
+    else:
+        guided = False
+    TARGET = len(targets) if guided else 3
+
+    rms_ref = [0.0]
+    detections: list[tuple[str, float, bool]] = []  # (detected, conf, correct)
+    lock = threading.Lock()
+
+    def factory(inner_cb):
+        def wrapper(indata, *args):
+            with lock:
+                rms_ref[0] = float(np.sqrt(np.mean(indata[:, 0] ** 2)))
+            inner_cb(indata, *args)
+
+        class _Cm:
+            def __enter__(self):
+                self._s = sd.InputStream(
+                    samplerate=SAMPLE_RATE, blocksize=BLOCK_SIZE,
+                    channels=1, callback=wrapper,
+                )
+                self._s.start()
+                return self
+            def __exit__(self, *_):
+                self._s.stop()
+                self._s.close()
+
+        return _Cm()
+
+    detector = NoteDetector()
+    detector.start(stream_factory=factory)
+
+    curses.curs_set(0)
+    stdscr.nodelay(True)
+    ready = False
+
+    try:
+        while True:
+            detection = detector.get(timeout=0.05)
+            if detection:
+                note, conf, _ = detection
+                idx = len(detections)
+                correct = (note == targets[idx]) if guided and idx < len(targets) else True
+                detections.append((note, conf, correct))
+                detector.flush()
+
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            row = 0
+
+            def put(text, attr=0):
+                nonlocal row
+                if row < h - 1:
+                    stdscr.addstr(row, 0, text[:w - 1], attr)
+                    row += 1
+
+            put('  Calibration', curses.A_BOLD)
+            put('')
+
+            with lock:
+                rms = rms_ref[0]
+            filled = min(30, int(rms / 0.08 * 30))
+            bar = '█' * filled + '·' * (30 - filled)
+            level_label = 'good' if rms > 0.015 else 'low ' if rms > 0.002 else 'none'
+            put(f'  Signal  [{bar}]  {level_label}')
+            put('')
+
+            done = len(detections) >= TARGET
+
+            if guided:
+                put('  Play each riff note in order:')
+                put('')
+                for i, t in enumerate(targets):
+                    if i < len(detections):
+                        got, conf, correct = detections[i]
+                        marker = '✓' if correct else '✗'
+                        rn = riff_notes[i]
+                        put(f'    {marker}  {t:<5}  got {got:<5}  conf {conf:.2f}'
+                            f'  (str {rn.string} fret {rn.fret})')
+                    elif i == len(detections):
+                        rn = riff_notes[i]
+                        put(f'    →  {t:<5}  play now  (str {rn.string} fret {rn.fret})',
+                            curses.A_BOLD)
+                    else:
+                        rn = riff_notes[i]
+                        put(f'       {t:<5}  (str {rn.string} fret {rn.fret})')
+            else:
+                put(f'  Play any note  ({len(detections)}/{TARGET} detected)')
+                for note, conf, _ in detections[-TARGET:]:
+                    put(f'    {note:<5}  conf {conf:.2f}')
+
+            put('')
+            if done:
+                put('  Mic OK — press Enter to start  or  q to cancel.',
+                    curses.A_BOLD)
+            else:
+                put('  [q] cancel')
+
+            stdscr.refresh()
+
+            key = stdscr.getch()
+            if key == ord('q'):
+                break
+            if key in (ord('\n'), ord('\r'), curses.KEY_ENTER) and done:
+                ready = True
+                break
+
+    finally:
+        detector.stop()
+
+    return ready
+
+
 def _play_riff(stdscr, riff_name: str, notes: list[RiffNote]):
+    if not _calibrate(stdscr, notes):
+        return None, {}
+
     curses.curs_set(0)
     stdscr.nodelay(True)
 
@@ -133,8 +268,18 @@ def _play_riff(stdscr, riff_name: str, notes: list[RiffNote]):
 
     _render(stdscr, riff_name, notes, current_idx, results, None)
 
+    from recordings import recording_wrap
+    from detector import SAMPLE_RATE as _SR, BLOCK_SIZE as _BS
+
+    rec_info: dict = {}
+    safe_name = riff_name.replace(' ', '_')
+    base_factory = lambda cb: sd.InputStream(
+        samplerate=_SR, blocksize=_BS, channels=1, callback=cb
+    )
+    stream_factory = recording_wrap(base_factory, f'riff_{safe_name}', _SR, out=rec_info)
+
     drill = RiffDrill(notes)
-    riff_result = drill.run(on_note_result=on_note_result)
+    riff_result = drill.run(on_note_result=on_note_result, stream_factory=stream_factory)
 
     # final screen
     stdscr.nodelay(False)
@@ -170,7 +315,7 @@ def _play_riff(stdscr, riff_name: str, notes: list[RiffNote]):
     stdscr.nodelay(False)
     stdscr.getch()
 
-    return riff_result
+    return riff_result, rec_info
 
 
 def cmd_add(args):
@@ -198,13 +343,17 @@ def cmd_play(args):
     def run(stdscr):
         return _play_riff(stdscr, args.play, notes)
 
-    riff_result = curses.wrapper(run)
+    riff_result, rec_info = curses.wrapper(run)
+    if riff_result is None:
+        return  # cancelled at calibration
 
+    wav_name = rec_info['path'].name if rec_info.get('path') else None
     record_riff_session(
         args.play,
         riff_result.accuracy,
         riff_result.avg_transition_ms,
         riff_result.transitions,
+        recording=wav_name,
     )
 
     # show weak transitions
